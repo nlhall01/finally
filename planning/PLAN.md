@@ -101,7 +101,6 @@ finally/
 ├── db/                       # Volume mount target (SQLite file lives here at runtime)
 │   └── .gitkeep              # Directory exists in repo; finally.db is gitignored
 ├── Dockerfile                # Multi-stage build (Node → Python)
-├── docker-compose.yml        # Optional convenience wrapper
 ├── .env                      # Environment variables (gitignored, .env.example committed)
 └── .gitignore
 ```
@@ -167,16 +166,28 @@ Both the simulator and the Massive client implement the same abstract interface.
 ### Shared Price Cache
 
 - A single background task (simulator or Massive poller) writes to an in-memory price cache
-- The cache holds the latest price, previous price, and timestamp for each ticker
-- SSE streams read from this cache and push updates to connected clients
+- The cache holds the latest price, previous price, seed price (used as daily open baseline), and timestamp for each ticker
+- SSE streams read from this cache on a fixed ~500ms interval and push updates to connected clients
+- When a new ticker is added to the watchlist, it is immediately initialized in the price cache (simulator uses the configured seed price; Massive client fetches the current price) so the first `GET /api/watchlist` response always includes a price
 - This architecture supports future multi-user scenarios without changes to the data layer
+
+### Price History
+
+- The backend maintains a per-ticker in-memory price history buffer alongside the price cache
+- The simulator writes one data point per second to the history buffer; older entries are pruned to a rolling 6-hour window
+- The Massive client stores each polled price in the same buffer
+- This history is served via `GET /api/market/history/{ticker}?period=...` (see Section 8)
+- For periods shorter than the available history, all available data is returned with no error
+- History is in-memory only — it resets on container restart, which is acceptable for a demo app
 
 ### SSE Streaming
 
 - Endpoint: `GET /api/stream/prices`
 - Long-lived SSE connection; client uses native `EventSource` API
-- Server pushes price updates for all tickers known to the system at a regular cadence (~500ms) — in the single-user model this is equivalent to the user's watchlist
-- Each SSE event contains ticker, price, previous price, timestamp, and change direction
+- Server pushes price updates for the **current watchlist** on a fixed ~500ms interval by reading from the price cache — one timer, not two independent loops
+- When the user adds a ticker, it appears in the SSE stream immediately on the next push cycle (no reconnect required)
+- Each SSE event contains ticker, price, previous price, seed price, timestamp, and change direction
+- `session_change_pct` is computed as `(current_price - seed_price) / seed_price * 100`, where `seed_price` is the price at container startup for the ticker (the baseline "session open")
 - Client handles reconnection automatically (EventSource has built-in retry)
 
 ---
@@ -236,8 +247,21 @@ All tables include a `user_id` column defaulting to `"default"`. This is hardcod
 - `user_id` TEXT (default: `"default"`)
 - `role` TEXT (`"user"` or `"assistant"`)
 - `content` TEXT
-- `actions` TEXT (JSON — trades executed, watchlist changes made; null for user messages)
+- `actions` TEXT (JSON — see schema below; null for user messages and assistant messages with no actions)
 - `created_at` TEXT (ISO timestamp)
+
+`actions` JSON schema:
+```json
+{
+  "trades": [
+    {"ticker": "AAPL", "side": "buy", "quantity": 10, "price": 191.45, "status": "executed"}
+  ],
+  "watchlist_changes": [
+    {"ticker": "PYPL", "action": "add", "status": "executed"}
+  ]
+}
+```
+`status` is `"executed"` on success or `"failed: <reason>"` on validation failure.
 
 ### Default Seed Data
 
@@ -252,6 +276,7 @@ All tables include a `user_id` column defaulting to `"default"`. This is hardcod
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/stream/prices` | SSE stream of live price updates |
+| GET | `/api/market/history/{ticker}` | Price history for chart. Query param: `period` — one of `5m`, `10m`, `30m`, `1h` |
 
 ### Portfolio
 | Method | Path | Description |
@@ -276,6 +301,52 @@ All tables include a `user_id` column defaulting to `"default"`. This is hardcod
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/health` | Health check (for Docker/deployment) |
+
+### Response Schemas
+
+**`GET /api/watchlist`**
+```json
+[
+  {
+    "ticker": "AAPL",
+    "price": 191.45,
+    "prev_price": 191.10,
+    "session_change_pct": 0.76,
+    "added_at": "2026-04-12T10:00:00Z"
+  }
+]
+```
+
+**`GET /api/portfolio`**
+```json
+{
+  "cash_balance": 7430.50,
+  "total_value": 12540.20,
+  "positions": [
+    {
+      "ticker": "AAPL",
+      "quantity": 10,
+      "avg_cost": 188.50,
+      "current_price": 191.45,
+      "unrealized_pnl": 29.50,
+      "unrealized_pnl_pct": 1.56
+    }
+  ]
+}
+```
+
+**`GET /api/market/history/{ticker}?period=1h`**
+```json
+{
+  "ticker": "AAPL",
+  "period": "1h",
+  "points": [
+    {"timestamp": "2026-04-12T09:00:00Z", "price": 189.20},
+    {"timestamp": "2026-04-12T09:01:00Z", "price": 189.55}
+  ]
+}
+```
+Note: if less history is available than the requested period (e.g., the simulator just started), the available data is returned without error.
 
 ---
 
@@ -325,7 +396,7 @@ Trades specified by the LLM execute automatically — no confirmation dialog. Th
 - It creates an impressive, fluid demo experience
 - It demonstrates agentic AI capabilities — the core theme of the course
 
-If a trade fails validation (e.g., insufficient cash), the error is included in the chat response so the LLM can inform the user.
+If a trade fails validation (e.g., insufficient cash), the backend generates a new assistant message describing the failure and stores it as a separate `chat_messages` row. It is returned to the frontend as an additional message in the response so it appears inline in the conversation.
 
 ### System Prompt Guidance
 
@@ -352,13 +423,13 @@ When `LLM_MOCK=true`, the backend returns deterministic mock responses instead o
 
 The frontend is a single-page application with a dense, terminal-inspired layout. The specific component architecture and layout system is up to the Frontend Engineer, but the UI should include these elements:
 
-- **Watchlist panel** — grid/table of watched tickers with: ticker symbol, current price (flashing green/red on change), daily change %, and a sparkline mini-chart (accumulated from SSE since page load)
-- **Main chart area** — larger chart for the currently selected ticker, with at minimum price over time. Clicking a ticker in the watchlist selects it here.
+- **Watchlist panel** — grid/table of watched tickers with: ticker symbol, current price (flashing green/red on change), session change % (computed as `(current - seed) / seed * 100` using the session open price as the baseline), and a sparkline mini-chart (accumulated from SSE since page load)
+- **Main chart area** — larger chart for the currently selected ticker showing price over time. Includes a period selector: `5m`, `10m`, `30m`, `1h`. Data is fetched from `GET /api/market/history/{ticker}?period=...`. Clicking a ticker in the watchlist selects it here.
 - **Portfolio heatmap** — treemap visualization where each rectangle is a position, sized by portfolio weight, colored by P&L (green = profit, red = loss)
 - **P&L chart** — line chart showing total portfolio value over time, using data from `portfolio_snapshots`
 - **Positions table** — tabular view of all positions: ticker, quantity, avg cost, current price, unrealized P&L, % change
 - **Trade bar** — simple input area: ticker field, quantity field, buy button, sell button. Market orders, instant fill.
-- **AI chat panel** — docked/collapsible sidebar. Message input, scrolling conversation history, loading indicator while waiting for LLM response. Trade executions and watchlist changes shown inline as confirmations.
+- **AI chat panel** — docked sidebar that collapses to a narrow vertical strip (clickable to re-expand). When open: message input, scrolling conversation history, loading indicator while waiting for LLM response. Trade executions and watchlist changes shown inline as confirmations.
 - **Header** — portfolio total value (updating live), connection status indicator, cash balance
 
 ### Technical Notes
@@ -433,7 +504,7 @@ The container is designed to deploy to AWS App Runner, Render, or any container 
 - LLM: structured output parsing handles all valid schemas, graceful handling of malformed responses, trade validation within chat flow
 - API routes: correct status codes, response shapes, error handling
 
-**Frontend (React Testing Library or similar)**:
+**Frontend (Vitest + React Testing Library)**:
 - Component rendering with mock data
 - Price flash animation triggers correctly on price changes
 - Watchlist CRUD operations
@@ -454,3 +525,5 @@ The container is designed to deploy to AWS App Runner, Render, or any container 
 - Portfolio visualization: heatmap renders with correct colors, P&L chart has data points
 - AI chat (mocked): send a message, receive a response, trade execution appears inline
 - SSE resilience: disconnect and verify reconnection
+
+
